@@ -470,3 +470,47 @@ select option { background: #141821; color: var(--text); }
   padding: 26px 20px; border: 1px dashed var(--border); border-radius: 12px;
   font-size: 12.5px;
 }
+
+/* ---------- 合并列表：可裁剪迷你时间轴 ---------- */
+.merge-item { display: block; padding: 12px 14px; }
+.merge-item .m-head { display: flex; align-items: center; gap: 12px; }
+.merge-item .m-head .m-info { flex: 1; min-width: 0; }
+.tlm { position: relative; margin-top: 10px; user-select: none; touch-action: none; }
+.tlm-track {
+  position: relative; height: 44px;
+  background: #0b0f18; border: 1px solid rgba(255, 255, 255, .09);
+  border-radius: 8px; overflow: hidden; cursor: pointer;
+}
+.tlm-film { position: absolute; inset: 0; background-size: 100% 100%; opacity: .92; }
+.tlm-film.no-thumb {
+  background:
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, .05) 0 2px, transparent 2px 13%),
+    linear-gradient(180deg, rgba(124, 108, 255, .14), rgba(34, 211, 238, .10));
+}
+.tlm-sel {
+  position: absolute; top: 0; bottom: 0; pointer-events: none;
+  background: rgba(124, 108, 255, .16);
+  border: 1.5px solid rgba(139, 123, 255, .9);
+  box-shadow: 0 0 0 1px rgba(124, 108, 255, .25), 0 0 20px rgba(124, 108, 255, .2);
+}
+.tlm-dim {
+  position: absolute; top: 0; bottom: 0;
+  background: rgba(5, 7, 12, .42);
+  pointer-events: none;
+}
+.tlm-h {
+  position: absolute; top: -2px; height: 48px; width: 13px;
+  transform: translateX(-50%);
+  background: linear-gradient(180deg, #ffffff, #ccd5e8);
+  border-radius: 6px; cursor: ew-resize; z-index: 3;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .5);
+  transition: box-shadow .15s ease;
+}
+.tlm-h:hover, .tlm-h.dragging {
+  box-shadow: 0 0 0 2px rgba(124, 108, 255, .5), 0 0 16px rgba(124, 108, 255, .6), 0 2px 8px rgba(0, 0, 0, .5);
+}
+.tlm-times {
+  display: flex; justify-content: space-between; margin-top: 4px;
+  font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.tlm-times .sel { color: var(--text); font-weight: 600; }

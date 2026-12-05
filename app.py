@@ -648,24 +648,29 @@ def write_concat_list(paths):
     return list_path
 
 
-def build_merge_command(paths, infos, fmt, out):
-    """全部规格一致时无损拼接；否则统一为第一个视频的分辨率 / 帧率后重编码拼接"""
-    n = len(paths)
-    total = sum(i["duration"] or 0 for i in infos)
-    first = infos[0]
+def build_merge_command(items, fmt, out):
+    """items: [{path, info, start, end}]。全部完整且规格一致时无损拼接；
+    有裁剪或规格不同时，统一为第一个视频的分辨率 / 帧率后重编码拼接"""
+    n = len(items)
+    total = sum(i["end"] - i["start"] for i in items)
+    first = items[0]["info"]
     w = first["width"] or 1280
     h = first["height"] or 720
     W, H = w - w % 2, h - h % 2
     fps_str = first.get("fpsStr") or "30"
-    has_audios = [bool(i["hasAudio"]) for i in infos]
 
     sig = set()
-    for i in infos:
-        sig.add((i.get("codecVideo"), i["width"], i["height"], i.get("fpsStr"),
-                 i.get("audioCodec"), i.get("audioSampleRate")))
+    trimmed = False
+    for it in items:
+        inf = it["info"]
+        sig.add((inf.get("codecVideo"), inf["width"], inf["height"], inf.get("fpsStr"),
+                 inf.get("audioCodec"), inf.get("audioSampleRate")))
+        if it["start"] > 0.01 or it["end"] < inf["duration"] - 0.01:
+            trimmed = True
+    paths = [it["path"] for it in items]
     list_path = write_concat_list(paths)
 
-    if len(sig) == 1:
+    if len(sig) == 1 and not trimmed:
         cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
                "-progress", "pipe:1",
                "-f", "concat", "-safe", "0", "-i", list_path]
@@ -678,22 +683,28 @@ def build_merge_command(paths, infos, fmt, out):
 
     cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
            "-progress", "pipe:1"]
-    for p in paths:
-        cmd += ["-i", p]
     silence_idx = n
+    has_audios = [it["info"]["hasAudio"] for it in items]
+    for it in items:
+        if it["start"] > 0.01:
+            cmd += ["-ss", f"{it['start']:.3f}"]
+        if it["end"] < it["info"]["duration"] - 0.01:
+            cmd += ["-t", f"{it['end'] - it['start']:.3f}"]
+        cmd += ["-i", it["path"]]
     if not all(has_audios):
         cmd += ["-f", "lavfi", "-t", f"{max(0.1, total):.3f}",
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     parts = []
-    for idx, inf in enumerate(infos):
+    for idx, it in enumerate(items):
+        inf = it["info"]
         parts.append(f"[{idx}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,"
                      f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str}[v{idx}]")
         if inf["hasAudio"]:
             parts.append(f"[{idx}:a]aresample=44100,"
                          f"aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]")
         else:
-            seg_start = sum(infos[j]["duration"] or 0 for j in range(idx))
-            seg_end = seg_start + (inf["duration"] or 0)
+            seg_start = sum(items[j]["end"] - items[j]["start"] for j in range(idx))
+            seg_end = seg_start + (it["end"] - it["start"])
             parts.append(f"[{silence_idx}:a]atrim=start={seg_start:.3f}:end={seg_end:.3f},"
                          f"asetpts=PTS-STARTPTS[a{idx}]")
     labels = "".join(f"[v{i}][a{i}]" for i in range(n))
@@ -717,34 +728,43 @@ def api_merge():
         if job["running"]:
             return jsonify({"error": "已有任务正在进行，请先等待完成或取消"}), 409
     body = request.get_json(silent=True) or {}
-    paths = [p.strip() for p in (body.get("paths") or []) if p and p.strip()]
-    if len(paths) < 2:
+    items = body.get("items") or []
+    if len(items) < 2:
         return jsonify({"error": "请至少添加两个视频"}), 400
-    infos = []
-    for p in paths:
+    parsed = []
+    for it in items:
+        p = (it.get("path") or "").strip()
         info = media_info(p)
         if not info or info["kind"] != "video" or not info["duration"]:
             return jsonify({"error": f"无效或不支持的视频：{os.path.basename(p)}"}), 400
-        infos.append(info)
+        try:
+            start = max(0.0, float(it.get("start") or 0))
+            end = float(it.get("end")) if it.get("end") not in (None, "") else info["duration"]
+        except (TypeError, ValueError):
+            return jsonify({"error": "裁剪参数错误"}), 400
+        end = min(end, info["duration"])
+        if end - start < 0.1:
+            return jsonify({"error": f"片段保留时长太短：{info['name']}"}), 400
+        parsed.append({"path": p, "info": info, "start": start, "end": end})
     fmt = body.get("fmt") or "mp4"
     if fmt not in ("mp4", "webm"):
         return jsonify({"error": f"不支持的输出格式：{fmt}"}), 400
 
-    out = unique_output_path(paths[0], fmt, tag="merged",
+    out = unique_output_path(parsed[0]["path"], fmt, tag="merged",
                              stem_override=sanitize_name(body.get("outputName")))
     try:
-        cmd, list_path = build_merge_command(paths, infos, fmt, out)
+        cmd, list_path = build_merge_command(parsed, fmt, out)
     except Exception as e:
         return jsonify({"error": str(e)}), 400
     cfg = {
-        "path": paths[0],
+        "path": parsed[0]["path"],
         "output": out,
         "kind": "merge",
         "format": fmt,
         "command": cmd,
         "concatList": list_path,
         "verb": "正在合并…",
-        "total": max(0.01, sum(i["duration"] or 0 for i in infos)),
+        "total": max(0.01, sum(i["end"] - i["start"] for i in parsed)),
     }
     with job_lock:
         job.update(running=True, progress=0.0, message=cfg["verb"], output="", error="", cancel=False)

@@ -912,28 +912,181 @@ el.cmpPreview.addEventListener("click", () => {
 /* ---------------- 合并模式 ---------------- */
 function renderMergeList() {
   el.mergeEmpty.hidden = state.mergeItems.length > 0;
-  el.mergeList.innerHTML = state.mergeItems.map((it, i) => `
-    <div class="merge-item">
-      <span class="idx">${i + 1}</span>
-      <div class="m-info">
-        <div class="m-name">${esc(it.info.name)}</div>
-        <div class="m-sub">${it.info.width || "?"}×${it.info.height || "?"} · ${fmtTime(it.info.duration)} · ${fmtSize(it.info.size)}${it.info.hasAudio ? "" : " · 无音轨"}</div>
+  el.mergeList.innerHTML = "";
+  state.mergeItems.forEach((it, i) => {
+    const card = document.createElement("div");
+    card.className = "merge-item";
+    card.innerHTML = `
+      <div class="m-head">
+        <span class="idx">${i + 1}</span>
+        <div class="m-info">
+          <div class="m-name">${esc(it.info.name)}</div>
+          <div class="m-sub">${it.info.width || "?"}×${it.info.height || "?"} · 原长 ${fmtTime(it.info.duration)} · ${fmtSize(it.info.size)}${it.info.hasAudio ? "" : " · 无音轨"}</div>
+        </div>
+        <div class="m-ops">
+          <button data-op="up" ${i === 0 ? "disabled" : ""}>上移</button>
+          <button data-op="down" ${i === state.mergeItems.length - 1 ? "disabled" : ""}>下移</button>
+          <button data-op="rm" class="m-remove">移除</button>
+        </div>
       </div>
-      <div class="m-ops">
-        <button data-op="up" data-i="${i}" ${i === 0 ? "disabled" : ""}>上移</button>
-        <button data-op="down" data-i="${i}" ${i === state.mergeItems.length - 1 ? "disabled" : ""}>下移</button>
-        <button data-op="rm" data-i="${i}" class="m-remove">移除</button>
-      </div>
-    </div>`).join("");
-  const n = state.mergeItems.length;
-  if (n) {
-    const totalDur = state.mergeItems.reduce((s, it) => s + (it.info.duration || 0), 0);
-    const totalSize = state.mergeItems.reduce((s, it) => s + (it.info.size || 0), 0);
-    el.mergeSummary.textContent = `共 ${n} 个视频 · 合并后约 ${fmtTime(totalDur)} · 输入总大小 ${fmtSize(totalSize)}`;
-  } else {
-    el.mergeSummary.textContent = "";
+      <div class="tlm">
+        <div class="tlm-track">
+          <div class="tlm-film"></div>
+          <div class="tlm-dim l"></div>
+          <div class="tlm-sel"></div>
+          <div class="tlm-dim r"></div>
+        </div>
+        <div class="tlm-h a"></div>
+        <div class="tlm-h b"></div>
+        <div class="tlm-times">
+          <span class="a"></span><span class="sel"></span><span class="b"></span>
+        </div>
+      </div>`;
+    el.mergeList.appendChild(card);
+    if (it.info.thumb) {
+      card.querySelector(".tlm-film").style.backgroundImage = `url("${it.info.thumb}")`;
+    } else {
+      card.querySelector(".tlm-film").classList.add("no-thumb");
+    }
+    card.querySelectorAll(".m-ops button").forEach((b) => {
+      b.addEventListener("click", () => {
+        if (state.merging) return;
+        const arr = state.mergeItems;
+        if (b.dataset.op === "up" && i > 0) [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
+        else if (b.dataset.op === "down" && i < arr.length - 1) [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]];
+        else if (b.dataset.op === "rm") arr.splice(i, 1);
+        else return;
+        renderMergeList();
+      });
+    });
+    makeMiniTL(card.querySelector(".tlm"), it, updateMergeSummary);
+  });
+  updateMergeSummary();
+  el.btnMerge.disabled = state.mergeItems.length < 2 || state.merging;
+}
+
+function makeMiniTL(container, item, onChange) {
+  const dur = item.info.duration;
+  const track = container.querySelector(".tlm-track");
+  const film = container.querySelector(".tlm-film");
+  const sel = container.querySelector(".tlm-sel");
+  const dimL = container.querySelector(".tlm-dim.l");
+  const dimR = container.querySelector(".tlm-dim.r");
+  const hA = container.querySelector(".tlm-h.a");
+  const hB = container.querySelector(".tlm-h.b");
+  const tA = container.querySelector(".tlm-times .a");
+  const tSel = container.querySelector(".tlm-times .sel");
+  const tB = container.querySelector(".tlm-times .b");
+  if (item.info.thumb) film.style.backgroundImage = `url("${item.info.thumb}")`;
+
+  const pct = (t) => dur ? (t / dur) * 100 : 0;
+  const pos = (e) => {
+    const r = track.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * dur;
+  };
+  const clamp = (t, which) => {
+    t = Math.min(dur - 0.1, Math.max(0.1, t));
+    return which === "a" ? Math.min(t, item.b - 0.1) : Math.max(t, item.a + 0.1);
+  };
+  function render() {
+    const a = pct(item.a), b = pct(item.b);
+    sel.style.left = a + "%";
+    sel.style.width = (b - a) + "%";
+    dimL.style.width = a + "%";
+    dimR.style.left = b + "%";
+    dimR.style.width = (100 - b) + "%";
+    hA.style.left = a + "%";
+    hB.style.left = b + "%";
+    tA.textContent = fmtTime(item.a);
+    tB.textContent = fmtTime(item.b);
+    tSel.textContent = `保留 ${(item.b - item.a).toFixed(1)} 秒`;
   }
-  el.btnMerge.disabled = n < 2 || state.merging;
+  function setPoint(which, t) {
+    if (which === "a") item.a = clamp(t, "a");
+    else item.b = clamp(t, "b");
+    render();
+    if (onChange) onChange();
+  }
+  function drag(handle, which) {
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add("dragging");
+      const move = (ev) => {
+        if (!(ev.buttons & 1)) return;
+        setPoint(which, pos(ev));
+      };
+      const up = () => {
+        handle.classList.remove("dragging");
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", up);
+        handle.removeEventListener("pointercancel", up);
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", up);
+      handle.addEventListener("pointercancel", up);
+    });
+  }
+  drag(hA, "a");
+  drag(hB, "b");
+  track.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    track.setPointerCapture(e.pointerId);
+    const t0 = pos(e);
+    const which = Math.abs(t0 - item.a) <= Math.abs(t0 - item.b) ? "a" : "b";
+    setPoint(which, t0);
+    const move = (ev) => {
+      if (!(ev.buttons & 1)) return;
+      setPoint(which, pos(ev));
+    };
+    const up = () => {
+      track.removeEventListener("pointermove", move);
+      track.removeEventListener("pointerup", up);
+      track.removeEventListener("pointercancel", up);
+    };
+    track.addEventListener("pointermove", move);
+    track.addEventListener("pointerup", up);
+    track.addEventListener("pointercancel", up);
+  });
+  render();
+}
+
+function updateMergeSummary() {
+  const n = state.mergeItems.length;
+  if (!n) {
+    el.mergeSummary.textContent = "";
+    return;
+  }
+  const totalDur = state.mergeItems.reduce((s, it) => s + (it.b - it.a), 0);
+  const totalSize = state.mergeItems.reduce((s, it) => s + (it.info.size || 0), 0);
+  el.mergeSummary.textContent = `共 ${n} 个视频 · 合并后约 ${fmtTime(totalDur)} · 输入总大小 ${fmtSize(totalSize)}`;
+}
+
+function uploadRaw(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  return fetch("/api/upload", { method: "POST", body: fd }).then(async (r) => {
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "上传失败");
+    return j;
+  });
+}
+
+async function addMergePaths(paths) {
+  let skipped = 0;
+  for (const p of paths) {
+    try {
+      const j = await postJSON("/api/load", { path: p });
+      if (j.info.kind === "video" && j.info.duration > 0) {
+        state.mergeItems.push({ path: j.path, info: j.info, a: 0, b: j.info.duration });
+      } else skipped++;
+    } catch { skipped++; }
+  }
+  if (skipped) toast(`${skipped} 个文件不是有效视频，已跳过`, true);
+  el.mergeResult.hidden = true;
+  state.mergeOutput = null;
+  renderMergeList();
 }
 
 function uploadRaw(file) {
@@ -957,6 +1110,8 @@ async function addMergePaths(paths) {
     } catch { skipped++; }
   }
   if (skipped) toast(`${skipped} 个文件不是有效视频，已跳过`, true);
+  el.mergeResult.hidden = true;
+  state.mergeOutput = null;
   renderMergeList();
 }
 
@@ -1011,7 +1166,7 @@ el.btnMerge.addEventListener("click", async () => {
   el.mergeText.textContent = "正在合并…";
   try {
     await postJSON("/api/merge", {
-      paths: state.mergeItems.map((it) => it.path),
+      items: state.mergeItems.map((it) => ({ path: it.path, start: it.a, end: it.b })),
       fmt: el.mergeFmtSeg.querySelector("button.active").dataset.fmt,
       outputName: el.mergeName.value.trim(),
     });
