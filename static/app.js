@@ -32,6 +32,8 @@ const el = {
   cmpResult: $("#cmpResult"), cmpOkText: $("#cmpOkText"), cmpSize: $("#cmpSize"),
   cmpReveal: $("#cmpReveal"), cmpPreview: $("#cmpPreview"),
   mergeUI: $("#mergeUI"), mergeList: $("#mergeList"), mergeEmpty: $("#mergeEmpty"),
+  pvVideo: $("#pvVideo"), pvBadge: $("#pvBadge"), pvEmpty: $("#pvEmpty"),
+  btnPreviewMerge: $("#btnPreviewMerge"), pvHint: $("#pvHint"),
   btnMergeAdd: $("#btnMergeAdd"), btnMergeClear: $("#btnMergeClear"), mergeSummary: $("#mergeSummary"),
   mergePanel: $("#mergePanel"), mergeFmtSeg: $("#mergeFmtSeg"), mergeName: $("#mergeName"),
   btnMerge: $("#btnMerge"),
@@ -757,6 +759,7 @@ function setMode(mode) {
   if (state.mode === mode) return;
   state.mode = mode;
   el.video.pause();
+  stopPreview();
   el.tabEdit.classList.toggle("active", mode === "edit");
   el.tabCompress.classList.toggle("active", mode === "compress");
   el.tabMerge.classList.toggle("active", mode === "merge");
@@ -911,25 +914,16 @@ el.cmpPreview.addEventListener("click", () => {
 
 /* ---------------- 合并模式 ---------------- */
 function renderMergeList() {
+  stopPreview();
   el.mergeEmpty.hidden = state.mergeItems.length > 0;
+  el.pvEmpty.hidden = state.mergeItems.length > 0;
   el.mergeList.innerHTML = "";
   state.mergeItems.forEach((it, i) => {
     const card = document.createElement("div");
-    card.className = "merge-item";
+    card.className = "mcard";
+    card.title = "点击从该片段开始预览合并效果";
     card.innerHTML = `
-      <div class="m-head">
-        <span class="idx">${i + 1}</span>
-        <div class="m-info">
-          <div class="m-name">${esc(it.info.name)}</div>
-          <div class="m-sub">${it.info.width || "?"}×${it.info.height || "?"} · 原长 ${fmtTime(it.info.duration)} · ${fmtSize(it.info.size)}${it.info.hasAudio ? "" : " · 无音轨"}</div>
-        </div>
-        <div class="m-ops">
-          <button data-op="up" ${i === 0 ? "disabled" : ""}>上移</button>
-          <button data-op="down" ${i === state.mergeItems.length - 1 ? "disabled" : ""}>下移</button>
-          <button data-op="rm" class="m-remove">移除</button>
-        </div>
-      </div>
-      <div class="tlm">
+      <div class="tlm compact">
         <div class="tlm-track">
           <div class="tlm-film"></div>
           <div class="tlm-dim l"></div>
@@ -941,15 +935,25 @@ function renderMergeList() {
         <div class="tlm-times">
           <span class="a"></span><span class="sel"></span><span class="b"></span>
         </div>
+      </div>
+      <div class="mcard-info">
+        <span class="m-idx">${i + 1}</span>
+        <div class="m-txt">
+          <div class="m-name">${esc(it.info.name)}</div>
+          <div class="m-sub">${fmtTime(it.a)}–${fmtTime(it.b)} · 保留 ${(it.b - it.a).toFixed(1)} 秒</div>
+        </div>
+      </div>
+      <div class="m-ops">
+        <button data-op="up" title="上移" ${i === 0 ? "disabled" : ""}>↑</button>
+        <button data-op="down" title="下移" ${i === state.mergeItems.length - 1 ? "disabled" : ""}>↓</button>
+        <button data-op="rm" title="移除" class="m-remove">✕</button>
       </div>`;
     el.mergeList.appendChild(card);
-    if (it.info.thumb) {
-      card.querySelector(".tlm-film").style.backgroundImage = `url("${it.info.thumb}")`;
-    } else {
-      card.querySelector(".tlm-film").classList.add("no-thumb");
-    }
+    if (it.info.thumb) card.querySelector(".tlm-film").style.backgroundImage = `url("${it.info.thumb}")`;
+    else card.querySelector(".tlm-film").classList.add("no-thumb");
     card.querySelectorAll(".m-ops button").forEach((b) => {
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
         if (state.merging) return;
         const arr = state.mergeItems;
         if (b.dataset.op === "up" && i > 0) [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
@@ -960,8 +964,13 @@ function renderMergeList() {
       });
     });
     makeMiniTL(card.querySelector(".tlm"), it, updateMergeSummary);
+    card.addEventListener("click", (ev) => {
+      if (ev.target.closest(".tlm") || ev.target.closest(".m-ops")) return;
+      startPreviewFrom(i);
+    });
   });
   updateMergeSummary();
+  el.btnPreviewMerge.disabled = state.mergeItems.length === 0;
   el.btnMerge.disabled = state.mergeItems.length < 2 || state.merging;
 }
 
@@ -1114,6 +1123,72 @@ async function addMergePaths(paths) {
   state.mergeOutput = null;
   renderMergeList();
 }
+
+/* ---------------- 合并预览：顺序连播所有裁剪片段 ---------------- */
+const PV = { playing: false, queue: [], idx: 0 };
+
+function stopPreview() {
+  PV.playing = false;
+  el.pvVideo.pause();
+  el.pvBadge.hidden = true;
+  el.btnPreviewMerge.textContent = "▶ 预览合并效果";
+  el.pvHint.textContent = "";
+}
+
+function playSeg(i) {
+  PV.idx = i;
+  const seg = PV.queue[i];
+  el.pvBadge.hidden = false;
+  el.pvBadge.textContent = `合并预览 · 片段 ${i + 1}/${PV.queue.length} · ${seg.name}`;
+  el.pvVideo.addEventListener("loadedmetadata", function onMeta() {
+    el.pvVideo.removeEventListener("loadedmetadata", onMeta);
+    el.pvVideo.currentTime = seg.a;
+    const p = el.pvVideo.play();
+    if (p && p.catch) p.catch(() => {});
+  }, { once: true });
+  el.pvVideo.src = "/media?path=" + encodeURIComponent(seg.path);
+  el.pvVideo.load();
+}
+
+function startPreviewFrom(idx) {
+  if (state.merging) return;
+  PV.queue = state.mergeItems.map((it) => ({ path: it.path, a: it.a, b: it.b, name: it.info.name }));
+  if (!PV.queue.length) return toast("请先添加视频", true);
+  PV.playing = true;
+  el.pvEmpty.hidden = true;
+  el.btnPreviewMerge.textContent = "⏹ 停止预览";
+  el.pvHint.textContent = "播放顺序即合并顺序，可在下方卡片拖动胶片条调整各片段的保留区间";
+  playSeg(idx);
+}
+
+el.btnPreviewMerge.addEventListener("click", () => {
+  if (PV.playing) stopPreview();
+  else startPreviewFrom(0);
+});
+
+el.pvVideo.addEventListener("timeupdate", () => {
+  if (!PV.playing) return;
+  const seg = PV.queue[PV.idx];
+  if (seg && el.pvVideo.currentTime >= seg.b - 0.05) {
+    if (PV.idx + 1 < PV.queue.length) playSeg(PV.idx + 1);
+    else {
+      PV.playing = false;
+      el.pvVideo.pause();
+      el.pvBadge.hidden = true;
+      el.btnPreviewMerge.textContent = "▶ 预览合并效果";
+      el.pvHint.textContent = "预览结束";
+    }
+  }
+});
+
+el.pvVideo.addEventListener("error", () => {
+  if (PV.playing) {
+    PV.playing = false;
+    el.pvBadge.hidden = true;
+    el.btnPreviewMerge.textContent = "▶ 预览合并效果";
+    toast("预览加载失败", true);
+  }
+});
 
 el.tabMerge.addEventListener("click", () => setMode("merge"));
 
