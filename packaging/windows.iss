@@ -1,5 +1,5 @@
 #define MyAppName "Modify Video"
-#define MyAppVersion "1.0.9"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Chemauto"
 #define MyAppURL "https://github.com/Chemauto/Modify-Video"
 
