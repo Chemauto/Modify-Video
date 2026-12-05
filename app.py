@@ -72,7 +72,7 @@ CONTAINER_KEYS = {
 
 
 # FFmpeg 自动下载：优先使用本项目 Releases 中的资源包，失败时回退到官方上游构建
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 RELEASE_BASE = "https://github.com/Chemauto/Modify-Video/releases/download/v1.0.1/"
 REPO_API_LATEST = "https://api.github.com/repos/Chemauto/Modify-Video/releases/latest"
 DOWNLOAD_URL_PREFIX = "https://github.com/Chemauto/Modify-Video/releases/download/"
@@ -214,11 +214,14 @@ def probe(path):
     fmt = data.get("format", {})
     width = height = 0
     has_audio = False
+    vstream = astream = None
     for s in data.get("streams", []):
-        if s.get("codec_type") == "video" and not width:
+        if s.get("codec_type") == "video" and vstream is None:
+            vstream = s
             width = s.get("width") or 0
             height = s.get("height") or 0
-        elif s.get("codec_type") == "audio":
+        elif s.get("codec_type") == "audio" and astream is None:
+            astream = s
             has_audio = True
     return {
         "path": path,
@@ -230,6 +233,10 @@ def probe(path):
         "height": height,
         "hasAudio": has_audio,
         "formatName": fmt.get("format_name", ""),
+        "codecVideo": (vstream or {}).get("codec_name"),
+        "fpsStr": (vstream or {}).get("avg_frame_rate", ""),
+        "audioCodec": (astream or {}).get("codec_name"),
+        "audioSampleRate": (astream or {}).get("sample_rate"),
     }
 
 
@@ -633,6 +640,118 @@ def api_compress():
     return jsonify({"ok": True, "output": cfg["output"]})
 
 
+def write_concat_list(paths):
+    fd, list_path = tempfile.mkstemp(suffix=".txt", prefix="mvconcat_")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        for p in paths:
+            f.write("file '" + p.replace("\\", "/").replace("'", "'\\''") + "'\n")
+    return list_path
+
+
+def build_merge_command(paths, infos, fmt, out):
+    """全部规格一致时无损拼接；否则统一为第一个视频的分辨率 / 帧率后重编码拼接"""
+    n = len(paths)
+    total = sum(i["duration"] or 0 for i in infos)
+    first = infos[0]
+    w = first["width"] or 1280
+    h = first["height"] or 720
+    W, H = w - w % 2, h - h % 2
+    fps_str = first.get("fpsStr") or "30"
+    has_audios = [bool(i["hasAudio"]) for i in infos]
+
+    sig = set()
+    for i in infos:
+        sig.add((i.get("codecVideo"), i["width"], i["height"], i.get("fpsStr"),
+                 i.get("audioCodec"), i.get("audioSampleRate")))
+    list_path = write_concat_list(paths)
+
+    if len(sig) == 1:
+        cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+               "-progress", "pipe:1",
+               "-f", "concat", "-safe", "0", "-i", list_path]
+        if fmt == "webm":
+            cmd += ["-c", "copy"]
+        else:
+            cmd += ["-c", "copy", "-movflags", "+faststart"]
+        cmd += [out]
+        return cmd, list_path
+
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+           "-progress", "pipe:1"]
+    for p in paths:
+        cmd += ["-i", p]
+    silence_idx = n
+    if not all(has_audios):
+        cmd += ["-f", "lavfi", "-t", f"{max(0.1, total):.3f}",
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+    parts = []
+    for idx, inf in enumerate(infos):
+        parts.append(f"[{idx}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                     f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str}[v{idx}]")
+        if inf["hasAudio"]:
+            parts.append(f"[{idx}:a]aresample=44100,"
+                         f"aformat=sample_rates=44100:channel_layouts=stereo[a{idx}]")
+        else:
+            seg_start = sum(infos[j]["duration"] or 0 for j in range(idx))
+            seg_end = seg_start + (inf["duration"] or 0)
+            parts.append(f"[{silence_idx}:a]atrim=start={seg_start:.3f}:end={seg_end:.3f},"
+                         f"asetpts=PTS-STARTPTS[a{idx}]")
+    labels = "".join(f"[v{i}][a{i}]" for i in range(n))
+    parts.append(f"{labels}concat=n={n}:v=1:a=1[v][a]")
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[a]"]
+    if fmt == "webm":
+        cmd += ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0",
+                "-deadline", "good", "-cpu-used", "4",
+                "-c:a", "libopus" if has_encoder("libopus") else "libvorbis", "-b:a", "128k"]
+    else:
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                "-movflags", "+faststart"]
+    cmd += [out]
+    return cmd, list_path
+
+
+@app.post("/api/merge")
+def api_merge():
+    with job_lock:
+        if job["running"]:
+            return jsonify({"error": "已有任务正在进行，请先等待完成或取消"}), 409
+    body = request.get_json(silent=True) or {}
+    paths = [p.strip() for p in (body.get("paths") or []) if p and p.strip()]
+    if len(paths) < 2:
+        return jsonify({"error": "请至少添加两个视频"}), 400
+    infos = []
+    for p in paths:
+        info = media_info(p)
+        if not info or info["kind"] != "video" or not info["duration"]:
+            return jsonify({"error": f"无效或不支持的视频：{os.path.basename(p)}"}), 400
+        infos.append(info)
+    fmt = body.get("fmt") or "mp4"
+    if fmt not in ("mp4", "webm"):
+        return jsonify({"error": f"不支持的输出格式：{fmt}"}), 400
+
+    out = unique_output_path(paths[0], fmt, tag="merged",
+                             stem_override=sanitize_name(body.get("outputName")))
+    try:
+        cmd, list_path = build_merge_command(paths, infos, fmt, out)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+    cfg = {
+        "path": paths[0],
+        "output": out,
+        "kind": "merge",
+        "format": fmt,
+        "command": cmd,
+        "concatList": list_path,
+        "verb": "正在合并…",
+        "total": max(0.01, sum(i["duration"] or 0 for i in infos)),
+    }
+    with job_lock:
+        job.update(running=True, progress=0.0, message=cfg["verb"], output="", error="", cancel=False)
+    threading.Thread(target=run_export, args=(cfg,), daemon=True).start()
+    return jsonify({"ok": True, "output": out})
+
+
 @app.get("/api/status")
 def api_status():
     with job_lock:
@@ -681,7 +800,7 @@ def maybe_wsl_path(path):
 MEDIA_FILEFILTER = "媒体文件|*.mp4 *.m4v *.webm *.mov *.mkv *.avi *.flv *.ts *.wmv *.mpg *.mpeg *.3gp *.gif *.jpg *.jpeg *.png *.webp *.bmp"
 
 
-def _pick_tkinter():
+def _pick_tkinter(multiple=False):
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -691,6 +810,15 @@ def _pick_tkinter():
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
+        if multiple:
+            paths = filedialog.askopenfilenames(
+                title="选择多个视频（合并模式）",
+                initialdir=last_dir["path"],
+                filetypes=[("视频文件", "*.mp4 *.m4v *.webm *.mov *.mkv *.avi *.flv *.ts *.wmv *.mpg *.mpeg *.3gp"),
+                           ("所有文件", "*.*")],
+            )
+            root.destroy()
+            return ("ok", list(paths)) if paths else ("cancel", None)
         path = filedialog.askopenfilename(
             title="选择媒体文件",
             initialdir=last_dir["path"],
@@ -705,23 +833,27 @@ def _pick_tkinter():
     return ("ok", path) if path else ("cancel", None)
 
 
-def _pick_zenity():
+def _pick_zenity(multiple=False):
     exe = shutil.which("zenity")
     if not exe:
         return "unavailable", None
     try:
-        r = subprocess.run(
-            [exe, "--file-selection", "--title=选择视频文件",
-             f"--file-filter={MEDIA_FILEFILTER}", "--file-filter=所有文件|*"],
-            capture_output=True, encoding="utf-8", errors="replace",
-            creationflags=CREATE_NO_WINDOW, timeout=180)
+        cmd = [exe, "--file-selection", "--title=选择媒体文件",
+               f"--file-filter={MEDIA_FILEFILTER}", "--file-filter=所有文件|*"]
+        if multiple:
+            cmd += ["--multiple", "--separator=" + chr(10)]
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace",
+                           creationflags=CREATE_NO_WINDOW, timeout=180)
     except Exception:
         return "unavailable", None
-    path = (r.stdout or "").strip()
-    return ("ok", path) if path else ("cancel", None)
+    out = (r.stdout or "").strip()
+    if multiple:
+        paths = [x.strip() for x in out.splitlines() if x.strip()]
+        return ("ok", paths) if paths else ("cancel", None)
+    return ("ok", out) if out else ("cancel", None)
 
 
-def _pick_kdialog():
+def _pick_kdialog(multiple=False):
     exe = shutil.which("kdialog")
     if not exe:
         return "unavailable", None
@@ -739,16 +871,21 @@ def _pick_kdialog():
 
 @app.post("/api/pick")
 def api_pick():
-    for picker in (_pick_tkinter, _pick_zenity, _pick_kdialog):
-        status, path = picker()
+    body = request.get_json(silent=True) or {}
+    multiple = bool(body.get("multiple"))
+    pickers = [(p, p.__defaults__ or (None,)) for p in (_pick_tkinter, _pick_zenity, _pick_kdialog)]
+    for picker, defaults in pickers:
+        status, path = picker(multiple)
         if status == "ok":
+            if multiple:
+                return jsonify({"paths": path})
             info = media_info(path, with_thumb=True)
             if not info:
                 return jsonify({"error": "请选择支持的媒体文件"}), 400
             last_dir["path"] = info["dir"]
             return jsonify({"path": path, "info": info})
         if status == "cancel":
-            return jsonify({"path": None})
+            return jsonify({"path": None, "paths": []})
     return jsonify({"error": "系统缺少文件选择组件（python3-tk / zenity / kdialog）。"
                              "可安装 python3-tk，或直接把文件拖进窗口 / 粘贴完整路径"}), 500
 

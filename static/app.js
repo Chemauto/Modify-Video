@@ -21,7 +21,7 @@ const el = {
   result: $("#result"), okLineText: $("#okLineText"), outPath: $("#outPath"),
   btnReveal: $("#btnReveal"), btnPreviewOut: $("#btnPreviewOut"), btnBackEdit: $("#btnBackEdit"),
   btnUpdate: $("#btnUpdate"), updatePanel: $("#updatePanel"),
-  tabEdit: $("#tabEdit"), tabCompress: $("#tabCompress"),
+  tabEdit: $("#tabEdit"), tabCompress: $("#tabCompress"), tabMerge: $("#tabMerge"),
   editorExtras: $("#editorExtras"), editPanel: $("#editPanel"), compressPanel: $("#compressPanel"),
   strengthChips: $("#strengthChips"), cmpRes: $("#cmpRes"), cmpFmtSeg: $("#cmpFmtSeg"),
   cmpEnhanceChips: $("#cmpEnhanceChips"), imgEnhanceChips: $("#imgEnhanceChips"), cmpName: $("#cmpName"),
@@ -31,6 +31,13 @@ const el = {
   cmpProg: $("#cmpProg"), cmpBar: $("#cmpBar"), cmpText: $("#cmpText"), cmpCancel: $("#cmpCancel"),
   cmpResult: $("#cmpResult"), cmpOkText: $("#cmpOkText"), cmpSize: $("#cmpSize"),
   cmpReveal: $("#cmpReveal"), cmpPreview: $("#cmpPreview"),
+  mergeUI: $("#mergeUI"), mergeList: $("#mergeList"), mergeEmpty: $("#mergeEmpty"),
+  btnMergeAdd: $("#btnMergeAdd"), btnMergeClear: $("#btnMergeClear"), mergeSummary: $("#mergeSummary"),
+  mergePanel: $("#mergePanel"), mergeFmtSeg: $("#mergeFmtSeg"), mergeName: $("#mergeName"),
+  btnMerge: $("#btnMerge"),
+  mergeProg: $("#mergeProg"), mergeBar: $("#mergeBar"), mergeText: $("#mergeText"), mergeCancel: $("#mergeCancel"),
+  mergeResult: $("#mergeResult"), mergeOkText: $("#mergeOkText"), mergeOut: $("#mergeOut"),
+  mergeReveal: $("#mergeReveal"), mergePreview: $("#mergePreview"),
   dropOverlay: $("#dropOverlay"), toast: $("#toast"),
 };
 
@@ -51,6 +58,11 @@ const state = {
   pendingDuration: 0,
   mode: "edit",
   kind: "video",
+  fileLoaded: false,
+  mergeItems: [],
+  merging: false,
+  mergeOutput: null,
+  mergeTimer: null,
   compressing: false,
   cmpOutput: null,
   cmpOriginalSize: 0,
@@ -112,6 +124,7 @@ function setFile(path, info, fromPreview = false) {
   el.empty.hidden = true;
   el.player.hidden = false;
   el.btnExport.disabled = false;
+  state.fileLoaded = true;
 
   // GIF 结果用 <img> 预览（浏览器 <video> 无法播放 GIF）；
   // 视频文件交给 <video>，加载失败时回退到 ffprobe 的时长刷新时间轴
@@ -226,6 +239,7 @@ el.btnChange.addEventListener("click", () => {
   el.video.hidden = false;
   state.videoMode = "video";
   state.path = null;
+  state.fileLoaded = false;
   el.player.hidden = true;
   el.empty.hidden = false;
 });
@@ -246,9 +260,25 @@ window.addEventListener("drop", (e) => {
   e.preventDefault();
   dragDepth = 0;
   el.dropOverlay.hidden = true;
-  const f = e.dataTransfer?.files?.[0];
-  if (!f) return;
-  uploadFile(f);
+  const files = [...(e.dataTransfer?.files || [])];
+  if (!files.length) return;
+  if (state.mode === "merge") {
+    (async () => {
+      let skipped = 0;
+      for (const f of files) {
+        try {
+          const j = await uploadRaw(f);
+          if (j.info.kind === "video" && j.info.duration > 0) {
+            state.mergeItems.push({ path: j.path, info: j.info });
+          } else skipped++;
+        } catch { skipped++; }
+      }
+      if (skipped) toast(`${skipped} 个文件无效，已跳过`, true);
+      renderMergeList();
+    })();
+    return;
+  }
+  uploadFile(files[0]);
 });
 
 function uploadFile(f) {
@@ -510,6 +540,7 @@ el.btnExport.addEventListener("click", async () => {
   state.exporting = true;
   el.btnExport.disabled = true;
   el.btnCompress.disabled = true;
+  el.btnMerge.disabled = true;
   el.result.hidden = true;
   el.prog.hidden = false;
   el.progBar.style.width = "0%";
@@ -531,6 +562,7 @@ el.btnExport.addEventListener("click", async () => {
     state.exporting = false;
     el.btnExport.disabled = false;
     el.btnCompress.disabled = false;
+    el.btnMerge.disabled = false;
     el.prog.hidden = true;
     toast(e.message, true);
   }
@@ -552,6 +584,7 @@ function pollStatus() {
       state.exporting = false;
       el.btnExport.disabled = false;
       el.btnCompress.disabled = false;
+      el.btnMerge.disabled = false;
       if (j.output) {
         state.outputPath = j.output;
         el.outPath.textContent = j.output;
@@ -572,6 +605,7 @@ el.btnCancel.addEventListener("click", async () => {
   state.exporting = false;
   el.btnExport.disabled = false;
   el.btnCompress.disabled = false;
+  el.btnMerge.disabled = false;
   toast("已取消导出");
 });
 
@@ -722,12 +756,17 @@ function setMode(mode) {
   if (mode === "edit" && state.kind === "image") return;
   if (state.mode === mode) return;
   state.mode = mode;
-  if (mode === "compress") el.video.pause();
+  el.video.pause();
   el.tabEdit.classList.toggle("active", mode === "edit");
   el.tabCompress.classList.toggle("active", mode === "compress");
+  el.tabMerge.classList.toggle("active", mode === "merge");
   el.editorExtras.hidden = mode !== "edit";
   el.editPanel.hidden = mode !== "edit";
   el.compressPanel.hidden = mode !== "compress";
+  el.mergePanel.hidden = mode !== "merge";
+  el.mergeUI.hidden = mode !== "merge";
+  el.player.hidden = mode === "merge" || !state.fileLoaded;
+  el.empty.hidden = state.fileLoaded || mode === "merge";
 }
 el.tabEdit.addEventListener("click", () => setMode("edit"));
 el.tabCompress.addEventListener("click", () => setMode("compress"));
@@ -784,6 +823,7 @@ el.btnCompress.addEventListener("click", async () => {
   state.cmpOriginalSize = state.info?.size || 0;
   el.btnCompress.disabled = true;
   el.btnExport.disabled = true;
+  el.btnMerge.disabled = true;
   el.cmpResult.hidden = true;
   el.cmpProg.hidden = false;
   el.cmpBar.style.width = "0%";
@@ -795,6 +835,7 @@ el.btnCompress.addEventListener("click", async () => {
     state.compressing = false;
     el.btnCompress.disabled = false;
     el.btnExport.disabled = false;
+    el.btnMerge.disabled = false;
     el.cmpProg.hidden = true;
     toast(e.message, true);
   }
@@ -816,6 +857,7 @@ function pollCompress() {
       state.compressing = false;
       el.btnCompress.disabled = false;
       el.btnExport.disabled = false;
+      el.btnMerge.disabled = false;
       if (j.output) {
         state.cmpOutput = j.output;
         el.cmpResult.hidden = false;
@@ -850,6 +892,7 @@ el.cmpCancel.addEventListener("click", async () => {
   state.compressing = false;
   el.btnCompress.disabled = false;
   el.btnExport.disabled = false;
+  el.btnMerge.disabled = false;
   toast("已取消压缩");
 });
 
@@ -864,4 +907,179 @@ el.cmpPreview.addEventListener("click", () => {
   state.previewPending = true;
   toast("正在载入压缩结果…");
   loadPath(state.cmpOutput, true);
+});
+
+/* ---------------- 合并模式 ---------------- */
+function renderMergeList() {
+  el.mergeEmpty.hidden = state.mergeItems.length > 0;
+  el.mergeList.innerHTML = state.mergeItems.map((it, i) => `
+    <div class="merge-item">
+      <span class="idx">${i + 1}</span>
+      <div class="m-info">
+        <div class="m-name">${esc(it.info.name)}</div>
+        <div class="m-sub">${it.info.width || "?"}×${it.info.height || "?"} · ${fmtTime(it.info.duration)} · ${fmtSize(it.info.size)}${it.info.hasAudio ? "" : " · 无音轨"}</div>
+      </div>
+      <div class="m-ops">
+        <button data-op="up" data-i="${i}" ${i === 0 ? "disabled" : ""}>上移</button>
+        <button data-op="down" data-i="${i}" ${i === state.mergeItems.length - 1 ? "disabled" : ""}>下移</button>
+        <button data-op="rm" data-i="${i}" class="m-remove">移除</button>
+      </div>
+    </div>`).join("");
+  const n = state.mergeItems.length;
+  if (n) {
+    const totalDur = state.mergeItems.reduce((s, it) => s + (it.info.duration || 0), 0);
+    const totalSize = state.mergeItems.reduce((s, it) => s + (it.info.size || 0), 0);
+    el.mergeSummary.textContent = `共 ${n} 个视频 · 合并后约 ${fmtTime(totalDur)} · 输入总大小 ${fmtSize(totalSize)}`;
+  } else {
+    el.mergeSummary.textContent = "";
+  }
+  el.btnMerge.disabled = n < 2 || state.merging;
+}
+
+function uploadRaw(file) {
+  const fd = new FormData();
+  fd.append("file", file);
+  return fetch("/api/upload", { method: "POST", body: fd }).then(async (r) => {
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "上传失败");
+    return j;
+  });
+}
+
+async function addMergePaths(paths) {
+  let skipped = 0;
+  for (const p of paths) {
+    try {
+      const j = await postJSON("/api/load", { path: p });
+      if (j.info.kind === "video" && j.info.duration > 0) {
+        state.mergeItems.push({ path: j.path, info: j.info });
+      } else skipped++;
+    } catch { skipped++; }
+  }
+  if (skipped) toast(`${skipped} 个文件不是有效视频，已跳过`, true);
+  renderMergeList();
+}
+
+el.tabMerge.addEventListener("click", () => setMode("merge"));
+
+el.btnMergeAdd.addEventListener("click", async () => {
+  if (state.merging) return;
+  try {
+    const j = await postJSON("/api/pick", { multiple: true });
+    const paths = j.paths || [];
+    if (!paths.length) return;
+    await addMergePaths(paths);
+  } catch (e) {
+    toast(e.message, true);
+  }
+});
+
+el.btnMergeClear.addEventListener("click", () => {
+  if (state.merging) return;
+  state.mergeItems = [];
+  renderMergeList();
+});
+
+el.mergeList.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-op]");
+  if (!b) return;
+  const i = parseInt(b.dataset.i, 10);
+  const arr = state.mergeItems;
+  if (b.dataset.op === "up" && i > 0) [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
+  else if (b.dataset.op === "down" && i < arr.length - 1) [arr[i + 1], arr[i]] = [arr[i], arr[i + 1]];
+  else if (b.dataset.op === "rm") arr.splice(i, 1);
+  else return;
+  renderMergeList();
+});
+
+el.mergeFmtSeg.addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-fmt]");
+  if (!b) return;
+  el.mergeFmtSeg.querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
+});
+
+el.btnMerge.addEventListener("click", async () => {
+  if (state.merging || state.exporting || state.compressing) return;
+  if (state.mergeItems.length < 2) return toast("请至少添加两个视频", true);
+  state.merging = true;
+  el.btnMerge.disabled = true;
+  el.btnExport.disabled = true;
+  el.btnCompress.disabled = true;
+  el.mergeResult.hidden = true;
+  el.mergeProg.hidden = false;
+  el.mergeBar.style.width = "0%";
+  el.mergeText.textContent = "正在合并…";
+  try {
+    await postJSON("/api/merge", {
+      paths: state.mergeItems.map((it) => it.path),
+      fmt: el.mergeFmtSeg.querySelector("button.active").dataset.fmt,
+      outputName: el.mergeName.value.trim(),
+    });
+    pollMerge();
+  } catch (e) {
+    state.merging = false;
+    el.btnMerge.disabled = false;
+    el.btnExport.disabled = false;
+    el.btnCompress.disabled = false;
+    el.mergeProg.hidden = true;
+    toast(e.message, true);
+  }
+});
+
+function pollMerge() {
+  clearTimeout(state.mergeTimer);
+  state.mergeTimer = setTimeout(async () => {
+    try {
+      const j = await (await fetch("/api/status")).json();
+      if (j.running) {
+        el.mergeBar.style.width = (j.progress || 0) + "%";
+        el.mergeText.textContent = `正在合并 ${j.progress || 0}%`;
+        pollMerge();
+        return;
+      }
+      el.mergeProg.hidden = true;
+      el.mergeBar.style.width = "0%";
+      state.merging = false;
+      el.btnMerge.disabled = state.mergeItems.length < 2;
+      el.btnExport.disabled = false;
+      el.btnCompress.disabled = false;
+      if (j.output) {
+        state.mergeOutput = j.output;
+        el.mergeResult.hidden = false;
+        el.mergeOut.textContent = j.output;
+        try {
+          const info = (await postJSON("/api/load", { path: j.output })).info;
+          el.mergeOut.textContent = `${info.name} · ${info.width || "?"}×${info.height || "?"} · ${fmtTime(info.duration)} · ${fmtSize(info.size)}`;
+        } catch {}
+        toast("合并完成 🎉");
+      } else if (j.error) {
+        toast(`合并失败：${j.error}`, true);
+      }
+    } catch {
+      pollMerge();
+    }
+  }, 400);
+}
+
+el.mergeCancel.addEventListener("click", async () => {
+  try { await postJSON("/api/cancel"); } catch {}
+  el.mergeProg.hidden = true;
+  state.merging = false;
+  el.btnMerge.disabled = state.mergeItems.length < 2;
+  el.btnExport.disabled = false;
+  el.btnCompress.disabled = false;
+  toast("已取消合并");
+});
+
+el.mergeReveal.addEventListener("click", async () => {
+  if (!state.mergeOutput) return;
+  try { await postJSON("/api/reveal", { path: state.mergeOutput }); } catch (e) { toast(e.message, true); }
+});
+
+el.mergePreview.addEventListener("click", () => {
+  if (!state.mergeOutput) return;
+  setMode("edit");
+  state.prevPath = null;
+  state.previewPending = false;
+  loadPath(state.mergeOutput);
 });
